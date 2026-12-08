@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.10"
+            django-spec: "Django>=4.2,<5.0"
+          - python-version: "3.10"
+            django-spec: "Django>=5.0,<6.0"
+          - python-version: "3.11"
+            django-spec: "Django>=4.2,<5.0"
+          - python-version: "3.11"
+            django-spec: "Django>=5.0,<6.0"
+          - python-version: "3.12"
+            django-spec: "Django>=4.2,<5.0"
+          - python-version: "3.12"
+            django-spec: "Django>=5.0,<6.0"
+          - python-version: "3.13"
+            django-spec: "Django>=5.1,<6.0"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "${{ matrix.django-spec }}" "hatchling>=1.27.0" "build>=1.2.1" "twine>=6.1.0"
+          python -m pip install --no-deps -e .
+      - name: Compile check
+        run: python -m compileall -q django_paymos tests
+      - name: Guard real Django is active in test suite
+        run: python -c "import tests.test_django_paymos as t; assert t.REAL_DJANGO, 'Expected real Django'"
+      - name: Run unit test suite
+        run: python -m unittest discover -s tests -v
+      - name: Build and verify distributions
+        run: |
+          python -m build
+          python -m twine check dist/*
+      - name: Smoke test built wheel in isolation and verify version
+        run: |
+          EXPECTED_VERSION=$(python -c "import pathlib, re; m = re.search(r'^version\s*=\s*\"([^\"]+)\"', pathlib.Path('pyproject.toml').read_text(encoding='utf-8'), re.M); assert m; print(m.group(1))")
+          python -m venv /tmp/django-paymos-smoke
+          /tmp/django-paymos-smoke/bin/python -m pip install --disable-pip-version-check "${{ matrix.django-spec }}" dist/*.whl
+          cd /tmp
+          /tmp/django-paymos-smoke/bin/python -c "import importlib.metadata, django_paymos; expected = '${EXPECTED_VERSION}'; assert django_paymos.__version__ == expected, (django_paymos.__version__, expected); assert importlib.metadata.version('django-paymos') == expected"

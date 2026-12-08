@@ -1,0 +1,73 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "django-paymos"
+version = "1.0.0"
+description = "Official Paymos custodial crypto payment integration for Django 4.2 and 5.x"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+  { name = "Paymos Labs", email = "support@paymos.io" },
+]
+dependencies = [
+  "Django>=4.2,<6.0",
+]
+keywords = [
+  "django",
+  "paymos",
+  "payments",
+  "crypto",
+  "stablecoins",
+  "usdt",
+  "usdc",
+  "webhooks",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Web Environment",
+  "Framework :: Django",
+  "Framework :: Django :: 4.2",
+  "Framework :: Django :: 5.0",
+  "Framework :: Django :: 5.1",
+  "Framework :: Django :: 5.2",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Internet :: WWW/HTTP",
+  "Topic :: Office/Business :: Financial",
+  "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+dev = [
+  "build>=1.2.1",
+  "twine>=6.1.0",
+]
+
+[project.urls]
+Homepage = "https://paymos.io"
+Documentation = "https://paymos.io/docs/server-sdks"
+Repository = "https://github.com/Paymos-labs/django-paymos"
+Issues = "https://github.com/Paymos-labs/django-paymos/issues"
+Changelog = "https://github.com/Paymos-labs/django-paymos/blob/main/CHANGELOG.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["django_paymos"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/django_paymos",
+  "/tests",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/LICENSE",
+  "/pyproject.toml",
+]

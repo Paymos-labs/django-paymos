@@ -1,0 +1,64 @@
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify release tag matches pyproject.toml and package version
+        run: |
+          python -c "import os, pathlib, tomllib; expected = os.environ['GITHUB_REF_NAME'].removeprefix('v'); actual = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']; assert actual == expected, f'tag {expected} != pyproject {actual}'"
+      - name: Install build and test tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "Django>=4.2,<6.0" "hatchling>=1.27.0" "build>=1.2.1" "twine>=6.1.0"
+          python -m pip install --no-deps -e .
+      - name: Guard real Django is active and run unit tests
+        run: |
+          python -c "import tests.test_django_paymos as t; assert t.REAL_DJANGO, 'Expected real Django'"
+          python -m unittest discover -s tests -v
+      - name: Build wheel and sdist
+        run: |
+          python -m build
+          python -m twine check dist/*
+      - name: Smoke test built wheel in isolation and verify version
+        run: |
+          EXPECTED_VERSION=$(python -c "import pathlib, tomllib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])")
+          python -m venv /tmp/django-paymos-smoke
+          /tmp/django-paymos-smoke/bin/python -m pip install --disable-pip-version-check "Django>=4.2,<6.0" dist/*.whl
+          cd /tmp
+          /tmp/django-paymos-smoke/bin/python -c "import importlib.metadata, django_paymos; expected = '${EXPECTED_VERSION}'; assert django_paymos.__version__ == expected; assert importlib.metadata.version('django-paymos') == expected"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-package
+          path: dist/
+          if-no-files-found: error
+
+  pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-package
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
