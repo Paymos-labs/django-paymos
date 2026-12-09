@@ -20,11 +20,27 @@ from .crypto import (
     MAX_WEBHOOK_TOLERANCE_SECONDS,
     MIN_WEBHOOK_TOLERANCE_SECONDS,
     PAYMOS_WEBHOOK_SIGNATURE_HEADER,
+    WebhookVerificationResult,
     verify_webhook_signature_detailed,
 )
 from .signals import paymos_webhook_received
 
 logger = logging.getLogger(__name__)
+
+HTTP_TITLES: dict[int, str] = {
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    413: "Payload Too Large",
+    415: "Unsupported Media Type",
+    422: "Unprocessable Content",
+    429: "Too Many Requests",
+    500: "Internal Server Error",
+    502: "Bad Gateway",
+    503: "Service Unavailable",
+}
 
 _SERVER_MISCONFIG_REASONS = frozenset({"empty_secret", "invalid_secret", "invalid_tolerance", "invalid_timestamp"})
 _MAX_CONTENT_LENGTH_SIGNIFICANT_DIGITS = 18
@@ -34,17 +50,43 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant not allowed: {token}")
 
 
-def _error_response(code: str, message: str, status: int) -> JsonResponse:
-    return JsonResponse({"error": {"code": code, "message": message}}, status=status)
+def _error_response(code: str, detail: str, status: int) -> JsonResponse:
+    response = JsonResponse(
+        {
+            "type": f"https://paymos.io/docs/errors/codes#{code}",
+            "title": HTTP_TITLES.get(status, "Error"),
+            "status": status,
+            "detail": detail,
+            "code": code,
+        },
+        status=status,
+        content_type="application/problem+json; charset=utf-8",
+    )
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Cache-Control"] = "no-store"
+    return response
+
+
+def _invalid_signature_response() -> JsonResponse:
+    return _error_response(
+        "invalid_signature",
+        "Invalid webhook signature.",
+        status=401,
+    )
 
 
 def _server_config_error(log_reason: str) -> JsonResponse:
     logger.error("Paymos webhook endpoint misconfigured: %s", log_reason)
-    return _error_response(
-        "invalid_configuration",
-        "Webhook endpoint is not properly configured.",
-        status=500,
-    )
+    return _invalid_signature_response()
+
+
+def _log_if_server_misconfig(result: WebhookVerificationResult) -> None:
+    reason = result.reason if isinstance(result.reason, str) else ""
+    if reason in _SERVER_MISCONFIG_REASONS:
+        logger.error(
+            "Paymos webhook endpoint misconfigured: verification rejected config (%s)",
+            reason,
+        )
 
 
 def _get_header(request: HttpRequest, name: str) -> str | None:
@@ -71,19 +113,26 @@ def _get_header(request: HttpRequest, name: str) -> str | None:
 class PaymosWebhookView(View):
     """Receive, verify, parse, and dispatch signed Paymos webhooks.
 
+    All error responses use RFC 9457 Problem Details
+    (``application/problem+json; charset=utf-8``) with ``X-Content-Type-Options: nosniff``,
+    ``Cache-Control: no-store``, and static safe details without disclosing internal
+    configuration or exception details.
+
     Enforcement order:
     1. ``POST`` only (all other HTTP methods receive ``405`` with ``Allow: POST``).
-    2. Validate server-side webhook configuration (secret, tolerance, body size cap,
-       clock) -> ``500 invalid_configuration`` without disclosing internal config details.
-    3. Enforce ``MAX_WEBHOOK_BODY_BYTES`` cap (guarding against digit-limit DoS on
-       ``Content-Length``) -> ``413``.
-    4. Read exact raw ``request.body`` bytes and verify ``X-Webhook-Signature``
-       HMAC-SHA256 fail-closed BEFORE any UTF-8 or JSON decoding -> ``401`` on client
-       auth failures.
-    5. Decode UTF-8 strictly (``errors="strict"``) -> ``400``.
-    6. Parse strict JSON object (``dict``, catching ``RecursionError``) -> ``400`` on
+    2. Validate ``MAX_WEBHOOK_BODY_BYTES`` cap (guarding against digit-limit DoS on
+       ``Content-Length``) -> ``413`` (invalid cap logs server-side and fails closed
+       with uniform ``401 invalid_signature``).
+    3. Validate server-side webhook configuration (secret, tolerance, clock) and
+       verify ``X-Webhook-Signature`` HMAC-SHA256 over exact raw ``request.body``
+       bytes fail-closed BEFORE any UTF-8 or JSON decoding -> server misconfigurations
+       are logged via ``logger.error(...)`` only, and ALL server misconfigurations and
+       signature verification failures return a uniform ``401 invalid_signature``
+       response (eliminating both configuration disclosure and config-presence oracles).
+    4. Decode UTF-8 strictly (``errors="strict"``) -> ``400``.
+    5. Parse strict JSON object (``dict``, catching ``RecursionError``) -> ``400`` on
        invalid JSON, arrays, ``null``, or primitives.
-    7. Dispatch :data:`django_paymos.signals.paymos_webhook_received` and return
+    6. Dispatch :data:`django_paymos.signals.paymos_webhook_received` and return
        ``200 {"received": true}`` (returning generic ``500`` without leaking secrets
        if a receiver raises).
     """
@@ -121,42 +170,8 @@ class PaymosWebhookView(View):
         tolerance = cfg_tolerance if need_tolerance else self.tolerance_seconds
         max_bytes = cfg_max_bytes if need_max_bytes else self.max_body_bytes
 
-        # Validate server configuration -> 500 without disclosing internal config state.
-        if not isinstance(secret, str) or not secret.strip():
-            return _server_config_error("webhook signing secret is missing or empty")
-        try:
-            secret.encode("utf-8")
-        except UnicodeEncodeError:
-            return _server_config_error("webhook signing secret is not valid UTF-8")
-
-        if (
-            isinstance(tolerance, bool)
-            or not isinstance(tolerance, int)
-            or tolerance < MIN_WEBHOOK_TOLERANCE_SECONDS
-            or tolerance > MAX_WEBHOOK_TOLERANCE_SECONDS
-        ):
-            return _server_config_error("webhook tolerance_seconds is out of valid bounds")
-
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
             return _server_config_error("max_body_bytes must be a positive integer")
-
-        resolved_now: int | None
-        if callable(self.now_seconds):
-            try:
-                resolved_now = self.now_seconds()
-            except Exception as exc:
-                return _server_config_error(f"now_seconds callback raised {type(exc).__name__}")
-        else:
-            resolved_now = self.now_seconds
-
-        if resolved_now is not None:
-            if (
-                isinstance(resolved_now, bool)
-                or not isinstance(resolved_now, int)
-                or resolved_now < 1
-                or resolved_now > MAX_UNIX_TIMESTAMP
-            ):
-                return _server_config_error("now_seconds resolved to an invalid timestamp")
 
         # Reject oversized Content-Length before reading request.body (guarded against int() digit-limit DoS).
         content_length_raw = _get_header(request, "Content-Length")
@@ -194,16 +209,52 @@ class PaymosWebhookView(View):
                 status=413,
             )
 
-        if not isinstance(raw_body, (bytes, bytearray, memoryview)):
-            return _error_response("invalid_body", "Webhook request body must be raw bytes.", status=400)
+        raw_bytes: bytes | None = None
+        if isinstance(raw_body, (bytes, bytearray, memoryview)):
+            raw_bytes = bytes(raw_body)
+            if len(raw_bytes) > max_bytes:
+                return _error_response(
+                    "payload_too_large",
+                    "Webhook request body exceeds maximum allowed size.",
+                    status=413,
+                )
 
-        raw_bytes = bytes(raw_body)
-        if len(raw_bytes) > max_bytes:
-            return _error_response(
-                "payload_too_large",
-                "Webhook request body exceeds maximum allowed size.",
-                status=413,
-            )
+        # Validate server configuration -> log server-side only and fail closed with uniform 401.
+        if not isinstance(secret, str) or not secret.strip():
+            return _server_config_error("webhook signing secret is missing or empty")
+        try:
+            secret.encode("utf-8")
+        except UnicodeEncodeError:
+            return _server_config_error("webhook signing secret is not valid UTF-8")
+
+        if (
+            isinstance(tolerance, bool)
+            or not isinstance(tolerance, int)
+            or tolerance < MIN_WEBHOOK_TOLERANCE_SECONDS
+            or tolerance > MAX_WEBHOOK_TOLERANCE_SECONDS
+        ):
+            return _server_config_error("webhook tolerance_seconds is out of valid bounds")
+
+        resolved_now: int | None
+        if callable(self.now_seconds):
+            try:
+                resolved_now = self.now_seconds()
+            except Exception as exc:
+                return _server_config_error(f"now_seconds callback raised {type(exc).__name__}")
+        else:
+            resolved_now = self.now_seconds
+
+        if resolved_now is not None:
+            if (
+                isinstance(resolved_now, bool)
+                or not isinstance(resolved_now, int)
+                or resolved_now < 1
+                or resolved_now > MAX_UNIX_TIMESTAMP
+            ):
+                return _server_config_error("now_seconds resolved to an invalid timestamp")
+
+        if raw_bytes is None:
+            return _error_response("invalid_body", "Webhook request body must be raw bytes.", status=400)
 
         signature_header = _get_header(request, PAYMOS_WEBHOOK_SIGNATURE_HEADER)
         verification = verify_webhook_signature_detailed(
@@ -214,13 +265,8 @@ class PaymosWebhookView(View):
             now_seconds=resolved_now,
         )
         if not verification.valid:
-            if verification.reason in _SERVER_MISCONFIG_REASONS:
-                return _server_config_error(f"verification rejected config ({verification.reason})")
-            return _error_response(
-                verification.reason or "signature_mismatch",
-                verification.message or "Webhook signature verification failed.",
-                status=401,
-            )
+            _log_if_server_misconfig(verification)
+            return _invalid_signature_response()
 
         try:
             body_text = raw_bytes.decode("utf-8", errors="strict")

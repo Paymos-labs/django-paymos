@@ -2,6 +2,13 @@
 
 All notable changes to `django-paymos` will be documented in this file.
 
+## [1.0.1] - 2026-12-09
+
+### Security & Changed
+- **RFC 9457 ProblemDetails webhook errors (`django_paymos.views`)**: Converted every HTTP error response from `PaymosWebhookView` / `paymos_webhook_view` to Paymos's canonical RFC 9457 `ProblemDetails` format (`Content-Type: application/problem+json; charset=utf-8`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`) with `{ type, title, status, detail, code }` linking to `https://paymos.io/docs/errors/codes#<code>` and removed the legacy `{ "error": ... }` envelope.
+- **Zero config disclosure, zero config-presence oracle, and zero exception leakage**: Logged internal webhook configuration errors (`settings.PAYMOS` errors, missing/invalid `WEBHOOK_SECRET`, invalid tolerance, invalid `MAX_WEBHOOK_BODY_BYTES`, or broken `now_seconds` clock) server-side via `logger.error(...)` only, and returned a uniform, byte-identical `401` (`code: "invalid_signature"`, `title: "Unauthorized"`, `detail: "Invalid webhook signature."`) across every server misconfiguration and every signature verification failure (`empty_secret`, `invalid_secret`, `invalid_tolerance`, `invalid_timestamp`, `max_body_bytes`, `now_seconds`, `missing_signature`, `malformed_header`, `timestamp_skew` / `timestamp_out_of_range`, `signature_mismatch`), ensuring runtime verification details, exception messages, and server configuration reasons never appear in HTTP error responses.
+- Updated package version and `PAYMOS_USER_AGENT` to `1.0.1` (`paymos-django/1.0.1`).
+
 ## [1.0.0] - 2026-12-08
 
 ### Added

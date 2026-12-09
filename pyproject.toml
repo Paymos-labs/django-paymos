@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "django-paymos"
-version = "1.0.0"
+version = "1.0.1"
 description = "Official Paymos custodial crypto payment integration for Django 4.2 and 5.x"
 readme = "README.md"
 requires-python = ">=3.10"

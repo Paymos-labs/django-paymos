@@ -123,7 +123,8 @@ def _install_minimal_django_stubs() -> None:
 
     class JsonResponse(HttpResponse):
         def __init__(self, data: Any, status: int = 200, **kwargs: Any) -> None:
-            super().__init__(json.dumps(data).encode("utf-8"), status=status, content_type="application/json")
+            content_type = kwargs.pop("content_type", "application/json")
+            super().__init__(json.dumps(data).encode("utf-8"), status=status, content_type=content_type)
 
     def csrf_exempt(view_func: Any) -> Any:
         view_func.csrf_exempt = True
@@ -278,11 +279,13 @@ from django_paymos.client import (  # noqa: E402
     is_valid_decimal_amount,
     is_valid_non_negative_decimal_amount,
     normalize_base_url,
+    parse_problem_details,
 )
 from django_paymos.conf import get_settings  # noqa: E402
 from django_paymos.crypto import (  # noqa: E402
     PAYMOS_TIMESTAMP_HEADER,
     PAYMOS_WEBHOOK_SIGNATURE_HEADER,
+    WebhookVerificationResult,
     build_webhook_signature_header,
     canonicalize_query,
     parse_webhook_signature_header,
@@ -296,7 +299,7 @@ from django_paymos.crypto import (  # noqa: E402
 )
 from django_paymos.signals import paymos_webhook_received  # noqa: E402
 from django_paymos.urls import urlpatterns as paymos_urlpatterns  # noqa: E402
-from django_paymos.views import PaymosWebhookView, paymos_webhook_view  # noqa: E402
+from django_paymos.views import PaymosWebhookView, _error_response, paymos_webhook_view  # noqa: E402
 
 
 # All 16 canonical TON webhook fixtures from plugins/sdk-conformance/contract.json
@@ -490,8 +493,14 @@ class ProductFactsAndMetadataTests(unittest.TestCase):
         match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, re.MULTILINE)
         self.assertIsNotNone(match)
         assert match is not None
+        self.assertEqual(match.group(1), "1.0.1")
         self.assertEqual(django_paymos.__version__, match.group(1))
         self.assertEqual(PAYMOS_USER_AGENT, f"paymos-django/{django_paymos.__version__}")
+        changelog_text = (Path(_PACKAGE_ROOT) / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertRegex(
+            changelog_text,
+            re.compile(rf"^## \[{re.escape(django_paymos.__version__)}\]", re.MULTILINE),
+        )
 
     def test_django_app_config_and_urls(self) -> None:
         self.assertEqual(PaymosConfig.name, "django_paymos")
@@ -1323,21 +1332,91 @@ class PaymosWebhookViewTests(unittest.TestCase):
         kwargs.setdefault("now_seconds", self.NOW)
         return PaymosWebhookView.as_view(**kwargs)
 
+    def _assert_problem_response(
+        self,
+        resp: Any,
+        expected_status: int,
+        expected_code: str,
+        expected_title: str,
+        expected_detail: str | None = None,
+    ) -> dict[str, Any]:
+        self.assertEqual(resp.status_code, expected_status)
+        self.assertEqual(resp["Content-Type"], "application/problem+json; charset=utf-8")
+        self.assertEqual(resp["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(resp["Cache-Control"], "no-store")
+        raw_text = resp.content.decode("utf-8")
+        payload = json.loads(raw_text)
+        self.assertIsInstance(payload, dict)
+        self.assertNotIn("error", payload)
+        self.assertEqual(set(payload.keys()), {"type", "title", "status", "detail", "code"})
+        self.assertEqual(payload["type"], f"https://paymos.io/docs/errors/codes#{expected_code}")
+        self.assertEqual(payload["title"], expected_title)
+        self.assertEqual(payload["status"], expected_status)
+        self.assertEqual(payload["code"], expected_code)
+        self.assertIsInstance(payload["detail"], str)
+        self.assertTrue(payload["detail"])
+        if expected_detail is not None:
+            self.assertEqual(payload["detail"], expected_detail)
+        parsed = parse_problem_details(raw_text, status=expected_status)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["type"], payload["type"])
+        self.assertEqual(parsed["title"], expected_title)
+        self.assertEqual(parsed["status"], expected_status)
+        self.assertEqual(parsed["detail"], payload["detail"])
+        self.assertEqual(parsed["code"], expected_code)
+        return payload
+
+    def _assert_uniform_invalid_signature(
+        self,
+        resp: Any,
+        expected_bytes: bytes | None = None,
+    ) -> bytes:
+        self._assert_problem_response(
+            resp,
+            401,
+            "invalid_signature",
+            "Unauthorized",
+            "Invalid webhook signature.",
+        )
+        if expected_bytes is not None:
+            self.assertEqual(resp.content, expected_bytes)
+        return bytes(resp.content)
+
+    def test_error_response_helper_defaults_unknown_status_title(self) -> None:
+        resp = _error_response("custom_problem", "Static problem detail.", status=418)
+        self._assert_problem_response(resp, 418, "custom_problem", "Error", "Static problem detail.")
+
     def test_non_post_methods_return_405(self) -> None:
         view = self._view()
         with _SettingsPatch({"WEBHOOK_SECRET": self.SECRET}):
             for method in ("GET", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"):
                 with self.subTest(method=method):
                     resp = view(_make_request(method=method))
-                    self.assertEqual(resp.status_code, 405)
+                    self._assert_problem_response(
+                        resp,
+                        405,
+                        "method_not_allowed",
+                        "Method Not Allowed",
+                        "Only POST requests are accepted.",
+                    )
                     self.assertEqual(resp["Allow"], "POST")
 
-    def test_server_misconfiguration_returns_500_without_disclosure(self) -> None:
-        # H-2: ALL server misconfigurations MUST return HTTP 500 with generic invalid_configuration
+    def test_server_misconfiguration_returns_uniform_401_without_disclosure(self) -> None:
+        # ALL server misconfigurations MUST log via logger.error(...) server-side only and fail
+        # closed with byte-identical HTTP 401 RFC 9457 invalid_signature (no 500 config disclosure
+        # and no config-presence oracle).
         body = b'{"event_id":"evt_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{}}'
         sig = build_webhook_signature_header(self.SECRET, self.NOW, body)
+        wrong_sig = build_webhook_signature_header("whsec_other_secret", self.NOW, body)
 
-        # 1. Missing / empty WEBHOOK_SECRET -> 500 (NOT 401, never leaks "empty_secret")
+        with _SettingsPatch({"WEBHOOK_SECRET": self.SECRET}):
+            baseline_resp = self._view()(
+                _make_request("POST", body=body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: wrong_sig})
+            )
+            baseline_bytes = self._assert_uniform_invalid_signature(baseline_resp)
+
+        # 1. Misconfigured settings.PAYMOS -> logger.error + byte-identical 401 invalid_signature
         for bad_cfg in (
             {},
             {"WEBHOOK_SECRET": ""},
@@ -1349,32 +1428,63 @@ class PaymosWebhookViewTests(unittest.TestCase):
             "not-a-dict",
         ):
             with self.subTest(settings_paymos=repr(bad_cfg)):
-                with _SettingsPatch(bad_cfg):
+                with _SettingsPatch(bad_cfg), self.assertLogs("django_paymos.views", level="ERROR") as logs:
                     resp = self._view()(_make_request("POST", body=body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig}))
-                    self.assertEqual(resp.status_code, 500)
-                    payload = json.loads(resp.content.decode("utf-8"))
-                    self.assertEqual(payload["error"]["code"], "invalid_configuration")
-                    self.assertNotIn("empty_secret", resp.content.decode("utf-8"))
-                    self.assertNotIn(self.SECRET, resp.content.decode("utf-8"))
+                self.assertTrue(any("Paymos webhook endpoint misconfigured" in entry for entry in logs.output))
+                self._assert_uniform_invalid_signature(resp, expected_bytes=baseline_bytes)
+                resp_text = resp.content.decode("utf-8")
+                for forbidden in (
+                    "invalid_configuration",
+                    "not properly configured",
+                    "empty_secret",
+                    "invalid_secret",
+                    "invalid_tolerance",
+                    "invalid_timestamp",
+                    "max_body_bytes",
+                    "settings.PAYMOS",
+                    self.SECRET,
+                ):
+                    self.assertNotIn(forbidden, resp_text)
 
-        # 2. Invalid view-level overrides -> 500 (no silent fallback on bad max_body_bytes!)
+        # 2. Invalid view-level overrides -> logger.error + byte-identical 401 invalid_signature
         for bad_overrides in (
             {"webhook_secret": "\ud800"},
             {"webhook_secret": self.SECRET, "tolerance_seconds": -1},
             {"webhook_secret": self.SECRET, "tolerance_seconds": True},
             {"webhook_secret": self.SECRET, "max_body_bytes": 0},
             {"webhook_secret": self.SECRET, "max_body_bytes": True},
-            {"webhook_secret": self.SECRET, "now_seconds": lambda: (_ for _ in ()).throw(RuntimeError("clock boom"))},
+            {
+                "webhook_secret": self.SECRET,
+                "now_seconds": lambda: (_ for _ in ()).throw(RuntimeError("clock boom whsec_leak")),
+            },
             {"webhook_secret": self.SECRET, "now_seconds": lambda: 0},
             {"webhook_secret": self.SECRET, "now_seconds": True},
         ):
             with self.subTest(overrides=repr(bad_overrides)):
                 view = PaymosWebhookView.as_view(**bad_overrides)
-                resp = view(_make_request("POST", body=body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig}))
-                self.assertEqual(resp.status_code, 500)
-                self.assertEqual(json.loads(resp.content.decode("utf-8"))["error"]["code"], "invalid_configuration")
+                with self.assertLogs("django_paymos.views", level="ERROR") as logs:
+                    resp = view(_make_request("POST", body=body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig}))
+                self.assertTrue(any("Paymos webhook endpoint misconfigured" in entry for entry in logs.output))
+                self._assert_uniform_invalid_signature(resp, expected_bytes=baseline_bytes)
+                resp_text = resp.content.decode("utf-8")
+                for forbidden in (
+                    "invalid_configuration",
+                    "clock boom",
+                    "whsec_leak",
+                    "RuntimeError",
+                    self.SECRET,
+                ):
+                    self.assertNotIn(forbidden, resp_text)
 
-        # 3. Unrelated broken TIMEOUT_SECONDS in settings.PAYMOS does NOT break view with explicit webhook_secret
+        # 3. Oversized Content-Length returns identical 413 regardless of whether WEBHOOK_SECRET is set
+        with _SettingsPatch({"WEBHOOK_SECRET": "", "MAX_WEBHOOK_BODY_BYTES": 64}):
+            resp_big_unconfigured = self._view()(_make_request("POST", body=b"{}", headers={"Content-Length": "65"}))
+        with _SettingsPatch({"WEBHOOK_SECRET": self.SECRET, "MAX_WEBHOOK_BODY_BYTES": 64}):
+            resp_big_configured = self._view()(_make_request("POST", body=b"{}", headers={"Content-Length": "65"}))
+        self.assertEqual(resp_big_unconfigured.status_code, 413)
+        self.assertEqual(resp_big_unconfigured.content, resp_big_configured.content)
+
+        # 4. Unrelated broken TIMEOUT_SECONDS in settings.PAYMOS does NOT break view with explicit webhook_secret
         with _SettingsPatch({"TIMEOUT_SECONDS": -999}):
             view = self._view(webhook_secret=self.SECRET)
             resp = view(_make_request("POST", body=body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig}))
@@ -1385,18 +1495,36 @@ class PaymosWebhookViewTests(unittest.TestCase):
         with _SettingsPatch({"WEBHOOK_SECRET": self.SECRET, "MAX_WEBHOOK_BODY_BYTES": 64}):
             # Content-Length cap
             req_cl = _make_request("POST", body=b"{}", headers={"Content-Length": "65"})
-            self.assertEqual(view(req_cl).status_code, 413)
+            self._assert_problem_response(
+                view(req_cl),
+                413,
+                "payload_too_large",
+                "Payload Too Large",
+                "Webhook request body exceeds maximum allowed size.",
+            )
 
             # H-1: 5000-digit Content-Length does NOT trigger Python int() ValueError DoS -> 413
             req_dos = _make_request("POST", body=b"{}", headers={"Content-Length": "9" * 5000})
-            self.assertEqual(view(req_dos).status_code, 413)
+            self._assert_problem_response(
+                view(req_dos),
+                413,
+                "payload_too_large",
+                "Payload Too Large",
+                "Webhook request body exceeds maximum allowed size.",
+            )
 
             # Raw body length cap
             big_body = b"{" + b" " * 100 + b"}"
             req_big = _make_request("POST", body=big_body)
-            self.assertEqual(view(req_big).status_code, 413)
+            self._assert_problem_response(
+                view(req_big),
+                413,
+                "payload_too_large",
+                "Payload Too Large",
+                "Webhook request body exceeds maximum allowed size.",
+            )
 
-            # RequestDataTooBig exception from Django
+            # RequestDataTooBig exception from Django (never leaks exception message)
             class _TooBigRequest:
                 method = "POST"
                 headers: dict[str, str] = {}
@@ -1404,9 +1532,35 @@ class PaymosWebhookViewTests(unittest.TestCase):
 
                 @property
                 def body(self) -> bytes:
-                    raise RequestDataTooBig("too big")
+                    raise RequestDataTooBig("internal_django_limit_secret_marker")
 
-            self.assertEqual(view(_TooBigRequest()).status_code, 413)
+            resp_too_big = view(_TooBigRequest())
+            self._assert_problem_response(
+                resp_too_big,
+                413,
+                "payload_too_large",
+                "Payload Too Large",
+                "Webhook request body exceeds maximum allowed size.",
+            )
+            self.assertNotIn("internal_django_limit_secret_marker", resp_too_big.content.decode("utf-8"))
+
+    def test_non_bytes_body_returns_400_problem_details(self) -> None:
+        class _StringBodyRequest:
+            method = "POST"
+            headers: dict[str, str] = {}
+            META: dict[str, Any] = {}
+            body = '{"event_id":"evt_1"}'
+
+        view = self._view()
+        with _SettingsPatch({"WEBHOOK_SECRET": self.SECRET}):
+            resp = view(_StringBodyRequest())
+            self._assert_problem_response(
+                resp,
+                400,
+                "invalid_body",
+                "Bad Request",
+                "Webhook request body must be raw bytes.",
+            )
 
     def test_raw_bytes_hmac_before_utf8_bom_and_invalid_utf8(self) -> None:
         received: list[dict[str, Any]] = []
@@ -1424,10 +1578,10 @@ class PaymosWebhookViewTests(unittest.TestCase):
             bom_bytes = b"\xef\xbb\xbf" + json_bytes
 
             with _SettingsPatch({"WEBHOOK_SECRET": self.SECRET}):
-                # 1. BOM-prepended body with signature computed WITHOUT BOM -> 401
+                # 1. BOM-prepended body with signature computed WITHOUT BOM -> 401 invalid_signature
                 sig_no_bom = build_webhook_signature_header(self.SECRET, self.NOW, json_bytes)
                 resp1 = view(_make_request("POST", body=bom_bytes, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig_no_bom}))
-                self.assertEqual(resp1.status_code, 401)
+                baseline_401 = self._assert_uniform_invalid_signature(resp1)
                 self.assertEqual(len(received), 0)
 
                 # 2. BOM-signed body (HMAC over exact BOM + JSON bytes) -> 200
@@ -1439,18 +1593,23 @@ class PaymosWebhookViewTests(unittest.TestCase):
                 self.assertTrue(received[0]["raw_body"].startswith(b"\xef\xbb\xbf"))
                 self.assertEqual(received[0]["event_id"], "evt_bom")
 
-                # 3. Invalid UTF-8 byte 0x80 with signature computed for U+FFFD replacement -> 401
+                # 3. Invalid UTF-8 byte 0x80 with signature computed for U+FFFD replacement -> 401 invalid_signature
                 bad_utf8 = b'{"x":"' + b"\x80" + b'"}'
                 replacement_utf8 = '{"x":"\ufffd"}'.encode("utf-8")
                 sig_replacement = build_webhook_signature_header(self.SECRET, self.NOW, replacement_utf8)
                 resp3 = view(_make_request("POST", body=bad_utf8, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig_replacement}))
-                self.assertEqual(resp3.status_code, 401)
+                self._assert_uniform_invalid_signature(resp3, expected_bytes=baseline_401)
 
                 # 4. Validly signed invalid UTF-8 bytes -> passes HMAC, fails strict UTF-8 decode with 400
                 sig_bad_utf8 = build_webhook_signature_header(self.SECRET, self.NOW, bad_utf8)
                 resp4 = view(_make_request("POST", body=bad_utf8, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig_bad_utf8}))
-                self.assertEqual(resp4.status_code, 400)
-                self.assertEqual(json.loads(resp4.content.decode("utf-8"))["error"]["code"], "invalid_utf8")
+                self._assert_problem_response(
+                    resp4,
+                    400,
+                    "invalid_utf8",
+                    "Bad Request",
+                    "Webhook body must be valid UTF-8.",
+                )
         finally:
             paymos_webhook_received.disconnect(on_webhook)
 
@@ -1459,51 +1618,129 @@ class PaymosWebhookViewTests(unittest.TestCase):
 
         view = self._view()
         with _SettingsPatch({"WEBHOOK_SECRET": self.SECRET}):
-            for raw_body, expected_code in [
-                (b"{not-json", "invalid_json"),
-                (b'{"a": NaN}', "invalid_json"),
-                (b"null", "invalid_payload"),
-                (b"[1, 2, 3]", "invalid_payload"),
-                (b'"just a string"', "invalid_payload"),
-                (b"42", "invalid_payload"),
-                (b"true", "invalid_payload"),
+            for raw_body, expected_code, expected_detail in [
+                (b"{not-json", "invalid_json", "Webhook body must be valid JSON."),
+                (b'{"a": NaN}', "invalid_json", "Webhook body must be valid JSON."),
+                (b"null", "invalid_payload", "Webhook payload must be a JSON object."),
+                (b"[1, 2, 3]", "invalid_payload", "Webhook payload must be a JSON object."),
+                (b'"just a string"', "invalid_payload", "Webhook payload must be a JSON object."),
+                (b"42", "invalid_payload", "Webhook payload must be a JSON object."),
+                (b"true", "invalid_payload", "Webhook payload must be a JSON object."),
             ]:
                 with self.subTest(raw_body=raw_body[:40]):
                     sig = build_webhook_signature_header(self.SECRET, self.NOW, raw_body)
                     resp = view(_make_request("POST", body=raw_body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig}))
-                    self.assertEqual(resp.status_code, 400)
-                    self.assertEqual(json.loads(resp.content.decode("utf-8"))["error"]["code"], expected_code)
+                    self._assert_problem_response(resp, 400, expected_code, "Bad Request", expected_detail)
+                    self.assertNotIn("NaN", resp.content.decode("utf-8"))
 
-            # L-4: RecursionError during json.loads returns 400 invalid_json on all Python versions
+            # L-4: RecursionError during json.loads returns 400 invalid_json without leaking exception text
             nested_body = b'{"a":' * 2000 + b"1" + b"}" * 2000
             nested_sig = build_webhook_signature_header(self.SECRET, self.NOW, nested_body)
-            with patch("django_paymos.views.json.loads", side_effect=RecursionError("maximum recursion depth exceeded")):
+            with patch(
+                "django_paymos.views.json.loads",
+                side_effect=RecursionError("maximum recursion depth exceeded secret_marker"),
+            ):
                 resp_rec = view(
                     _make_request("POST", body=nested_body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: nested_sig})
                 )
-            self.assertEqual(resp_rec.status_code, 400)
-            self.assertEqual(json.loads(resp_rec.content.decode("utf-8"))["error"]["code"], "invalid_json")
+            self._assert_problem_response(
+                resp_rec,
+                400,
+                "invalid_json",
+                "Bad Request",
+                "Webhook body must be valid JSON.",
+            )
+            self.assertNotIn("secret_marker", resp_rec.content.decode("utf-8"))
+            self.assertNotIn("recursion", resp_rec.content.decode("utf-8").lower())
 
-    def test_client_auth_failures_return_401(self) -> None:
+    def test_client_auth_failures_return_uniform_401(self) -> None:
         view = self._view()
         body = b'{"event_id":"evt_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{}}'
         sig = build_webhook_signature_header(self.SECRET, self.NOW, body)
         legacy_header = "X-" + "Paymos-Signature"
 
         with _SettingsPatch({"WEBHOOK_SECRET": self.SECRET}):
-            # Legacy header ignored -> 401
-            resp = view(_make_request("POST", body=body, headers={legacy_header: sig}))
-            self.assertEqual(resp.status_code, 401)
+            cases = [
+                ("missing_header", {}),
+                ("legacy_header", {legacy_header: sig}),
+                ("malformed_header_dos", {PAYMOS_WEBHOOK_SIGNATURE_HEADER: f"t={'9' * 5000},v1={'a' * 64}"}),
+                ("expired_timestamp", {PAYMOS_WEBHOOK_SIGNATURE_HEADER: build_webhook_signature_header(self.SECRET, self.NOW - 600, body)}),
+                ("future_timestamp", {PAYMOS_WEBHOOK_SIGNATURE_HEADER: build_webhook_signature_header(self.SECRET, self.NOW + 600, body)}),
+                ("wrong_secret_hmac", {PAYMOS_WEBHOOK_SIGNATURE_HEADER: build_webhook_signature_header("whsec_other_secret", self.NOW, body)}),
+            ]
+            observed_bodies: set[bytes] = set()
+            for name, headers in cases:
+                with self.subTest(case=name):
+                    resp = view(_make_request("POST", body=body, headers=headers))
+                    observed_bodies.add(self._assert_uniform_invalid_signature(resp))
+                    resp_text = resp.content.decode("utf-8")
+                    for specific in (
+                        "missing_signature",
+                        "malformed_header",
+                        "timestamp_skew",
+                        "timestamp_out_of_range",
+                        "signature_mismatch",
+                    ):
+                        self.assertNotIn(specific, resp_text)
+            self.assertEqual(len(observed_bodies), 1)
 
-            # Huge t= DoS header -> 401 (no crash)
-            dos_sig = f"t={'9' * 5000},v1={'a' * 64}"
-            resp_dos = view(_make_request("POST", body=body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: dos_sig}))
-            self.assertEqual(resp_dos.status_code, 401)
+    def test_verification_internal_reasons_and_messages_never_leak_to_http(self) -> None:
+        from unittest.mock import patch
 
-            # Expired timestamp -> 401
-            old_sig = build_webhook_signature_header(self.SECRET, self.NOW - 600, body)
-            resp_old = view(_make_request("POST", body=body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: old_sig}))
-            self.assertEqual(resp_old.status_code, 401)
+        view = self._view()
+        body = b'{"event_id":"evt_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{}}'
+        sig = build_webhook_signature_header(self.SECRET, self.NOW, body)
+        poison = "POISONED_INTERNAL_DETAIL_whsec_secret_123"
+        observed_bodies: set[bytes] = set()
+
+        with _SettingsPatch({"WEBHOOK_SECRET": self.SECRET}):
+            # 1. Server misconfiguration reasons from verifier -> logger.error + byte-identical 401 invalid_signature
+            for internal_reason in ("empty_secret", "invalid_secret", "invalid_tolerance", "invalid_timestamp"):
+                with self.subTest(internal_reason=internal_reason):
+                    fake = WebhookVerificationResult(valid=False, reason=internal_reason, message=poison)
+                    with (
+                        patch("django_paymos.views.verify_webhook_signature_detailed", return_value=fake),
+                        self.assertLogs("django_paymos.views", level="ERROR") as logs,
+                    ):
+                        resp = view(_make_request("POST", body=body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig}))
+                    self.assertTrue(any(internal_reason in entry for entry in logs.output))
+                    observed_bodies.add(self._assert_uniform_invalid_signature(resp))
+                    resp_text = resp.content.decode("utf-8")
+                    self.assertNotIn(internal_reason, resp_text)
+                    self.assertNotIn("invalid_configuration", resp_text)
+                    self.assertNotIn(poison, resp_text)
+
+            # 2. Client signature failure reasons ALWAYS return byte-identical 401 invalid_signature, NEVER leak reason or message
+            for client_reason in (
+                "missing_signature",
+                "malformed_header",
+                "timestamp_skew",
+                "timestamp_out_of_range",
+                "signature_mismatch",
+            ):
+                with self.subTest(client_reason=client_reason):
+                    fake = WebhookVerificationResult(valid=False, reason=client_reason, message=poison)
+                    with patch("django_paymos.views.verify_webhook_signature_detailed", return_value=fake):
+                        resp = view(_make_request("POST", body=body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig}))
+                    observed_bodies.add(self._assert_uniform_invalid_signature(resp))
+                    resp_text = resp.content.decode("utf-8")
+                    self.assertNotIn(client_reason, resp_text)
+                    self.assertNotIn(poison, resp_text)
+
+            # 3. Unknown / unexpected / None reasons ALSO return byte-identical 401 invalid_signature, NEVER leak reason or message
+            for unexpected_reason in ("invalid_body", "internal_crash_whsec_999", "", None):
+                with self.subTest(unexpected_reason=repr(unexpected_reason)):
+                    fake = WebhookVerificationResult(valid=False, reason=unexpected_reason, message=poison)
+                    with patch("django_paymos.views.verify_webhook_signature_detailed", return_value=fake):
+                        resp = view(_make_request("POST", body=body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig}))
+                    observed_bodies.add(self._assert_uniform_invalid_signature(resp))
+                    resp_text = resp.content.decode("utf-8")
+                    self.assertNotIn(poison, resp_text)
+                    if unexpected_reason:
+                        self.assertNotIn(unexpected_reason, resp_text)
+
+        # Every misconfiguration and every signature failure produced byte-identical 401 output
+        self.assertEqual(len(observed_bodies), 1)
 
     def test_view_dispatches_ton_fixtures_and_signal_exception_never_leaks_secrets(self) -> None:
         received_ids: list[str | None] = []
@@ -1551,11 +1788,17 @@ class PaymosWebhookViewTests(unittest.TestCase):
             body = b'{"event_id":"evt_err","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{}}'
             sig = build_webhook_signature_header(leaked_marker, self.NOW, body)
             resp = view(_make_request("POST", body=body, headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig}))
-            self.assertEqual(resp.status_code, 500)
+            self._assert_problem_response(
+                resp,
+                500,
+                "webhook_handler_error",
+                "Internal Server Error",
+                "Webhook processing failed.",
+            )
             resp_text = resp.content.decode("utf-8")
             self.assertNotIn(leaked_marker, resp_text)
             self.assertNotIn("boom", resp_text)
-            self.assertEqual(json.loads(resp_text)["error"]["code"], "webhook_handler_error")
+            self.assertNotIn("RuntimeError", resp_text)
         finally:
             paymos_webhook_received.disconnect(exploding_receiver)
 
