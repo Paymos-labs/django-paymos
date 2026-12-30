@@ -54,6 +54,19 @@ class ParsedWebhookHeader:
     signatures: tuple[str, ...]
 
 
+class WebhookEnvironmentMismatchError(ValueError):
+    """Raised when webhook credentials or event ``data.is_test`` disagree on environment."""
+
+    def __init__(
+        self,
+        message: str = "Webhook event environment does not match configured Paymos credentials.",
+        *,
+        reason: str = "environment_mismatch",
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class WebhookVerificationResult:
     """Structured fail-closed webhook verification result."""
@@ -595,6 +608,168 @@ def verify_webhook_signature_detailed(
         signature_count=len(parsed.signatures),
         skew_seconds=skew,
     )
+
+
+def expected_is_test_from_api_key(api_key: str | None) -> bool | None:
+    """Resolve expected ``is_test`` boolean from a Paymos API key prefix."""
+    if not isinstance(api_key, str):
+        return None
+    trimmed = api_key.strip()
+    if trimmed.startswith(("pk_live_", "rk_live_")):
+        return False
+    if trimmed.startswith(("pk_test_", "rk_test_")):
+        return True
+    return None
+
+
+def expected_is_test_from_webhook_secret(secret: str | None) -> bool | None:
+    """Resolve expected ``is_test`` boolean from an explicit ``whsec_live_``/``whsec_test_`` prefix."""
+    if not isinstance(secret, str):
+        return None
+    trimmed = secret.strip()
+    if trimmed.startswith("whsec_live_"):
+        return False
+    if trimmed.startswith("whsec_test_"):
+        return True
+    return None
+
+
+def resolve_expected_webhook_is_test(
+    *,
+    api_key: str | None = None,
+    webhook_secret: str | None = None,
+) -> bool | None:
+    """Resolve expected ``data.is_test`` from ``api_key`` and ``webhook_secret`` prefixes.
+
+    Raises :class:`WebhookEnvironmentMismatchError` when both declare conflicting
+    environments (for example ``pk_live_*`` paired with ``whsec_test_*``).
+    """
+    key_is_test = expected_is_test_from_api_key(api_key)
+    secret_is_test = expected_is_test_from_webhook_secret(webhook_secret)
+    if key_is_test is not None and secret_is_test is not None and key_is_test is not secret_is_test:
+        raise WebhookEnvironmentMismatchError(
+            "Configured webhook signing secret environment conflicts with API key environment."
+        )
+    return key_is_test if key_is_test is not None else secret_is_test
+
+
+def verify_webhook_environment_parity(
+    event: Mapping[str, Any],
+    *,
+    api_key: str | None = None,
+    webhook_secret: str | None = None,
+) -> bool | None:
+    """Enforce credential prefix parity and strict boolean ``data.is_test`` matching.
+
+    Returns the resolved expected ``is_test`` boolean (or ``None`` when neither
+    credential declares an explicit environment). Raises
+    :class:`WebhookEnvironmentMismatchError` on conflict, missing/non-boolean
+    ``data.is_test``, or inverted environment.
+    """
+    expected = resolve_expected_webhook_is_test(
+        api_key=api_key,
+        webhook_secret=webhook_secret,
+    )
+    if expected is None:
+        return None
+
+    data = event.get("data") if isinstance(event, Mapping) else None
+    if not isinstance(data, Mapping) or "is_test" not in data:
+        raise WebhookEnvironmentMismatchError(
+            "Webhook event payload is missing strict boolean data.is_test."
+        )
+    raw_is_test = data["is_test"]
+    if type(raw_is_test) is not bool:
+        raise WebhookEnvironmentMismatchError(
+            "Webhook event payload data.is_test must be a strict JSON boolean."
+        )
+    if raw_is_test is not expected:
+        raise WebhookEnvironmentMismatchError(
+            "Webhook event environment does not match configured Paymos credentials."
+        )
+    return expected
+
+
+def verify_webhook_signature_with_matched_secret(
+    raw_body: bytes | bytearray | memoryview | str,
+    signature_header: str | None,
+    secrets: str | Sequence[str] | None,
+    *,
+    tolerance_seconds: int = DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
+    now_seconds: int | None = None,
+) -> tuple[WebhookVerificationResult, str | None]:
+    """Verify ``X-Webhook-Signature`` across one or more rotated secrets and track the matched secret.
+
+    Evaluates all candidate secrets without short-circuiting so timing does not leak
+    which secret matched. Returns ``(result, matched_secret)``.
+    """
+    if isinstance(secrets, str):
+        result = verify_webhook_signature_detailed(
+            raw_body,
+            signature_header,
+            secrets,
+            tolerance_seconds=tolerance_seconds,
+            now_seconds=now_seconds,
+        )
+        return result, (secrets if result.valid else None)
+
+    if not isinstance(secrets, Sequence) or isinstance(secrets, (bytes, bytearray)) or len(secrets) == 0:
+        return (
+            WebhookVerificationResult(
+                valid=False,
+                reason="empty_secret",
+                message="Webhook signing secret is not configured.",
+            ),
+            None,
+        )
+
+    candidates: list[str] = []
+    for candidate in secrets:
+        if not isinstance(candidate, str) or not candidate.strip():
+            return (
+                WebhookVerificationResult(
+                    valid=False,
+                    reason="empty_secret",
+                    message="Webhook signing secret is not configured.",
+                ),
+                None,
+            )
+        try:
+            candidate.encode("utf-8")
+        except UnicodeEncodeError:
+            return (
+                WebhookVerificationResult(
+                    valid=False,
+                    reason="invalid_secret",
+                    message="Webhook signing secret is invalid.",
+                ),
+                None,
+            )
+        candidates.append(candidate)
+
+    matched_result: WebhookVerificationResult | None = None
+    matched_secret: str | None = None
+    last_failure: WebhookVerificationResult | None = None
+
+    for candidate in candidates:
+        res = verify_webhook_signature_detailed(
+            raw_body,
+            signature_header,
+            candidate,
+            tolerance_seconds=tolerance_seconds,
+            now_seconds=now_seconds,
+        )
+        if res.valid and matched_result is None:
+            matched_result = res
+            matched_secret = candidate
+        elif not res.valid:
+            last_failure = res
+
+    if matched_result is not None:
+        return matched_result, matched_secret
+
+    assert last_failure is not None
+    return last_failure, None
 
 
 def verify_webhook_signature(

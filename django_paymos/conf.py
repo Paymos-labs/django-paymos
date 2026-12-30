@@ -18,6 +18,8 @@ from .crypto import (
     DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
     MAX_WEBHOOK_TOLERANCE_SECONDS,
     MIN_WEBHOOK_TOLERANCE_SECONDS,
+    WebhookEnvironmentMismatchError,
+    resolve_expected_webhook_is_test,
 )
 
 DEFAULT_MAX_WEBHOOK_BODY_BYTES = 1_048_576  # 1 MiB
@@ -91,6 +93,29 @@ def _read_positive_float(raw: Mapping[str, Any], key: str, default: float) -> fl
     return float(value)
 
 
+def validate_credential_environment_parity(api_key: str, webhook_secret: str) -> bool | None:
+    """Validate that configured ``API_KEY`` and ``WEBHOOK_SECRET`` do not declare conflicting environments.
+
+    Returns the resolved expected ``is_test`` boolean (or ``None`` when neither credential
+    declares an explicit environment), or raises :class:`PaymosConfigurationError` on mismatch.
+    """
+    try:
+        return resolve_expected_webhook_is_test(
+            api_key=api_key,
+            webhook_secret=webhook_secret,
+        )
+    except WebhookEnvironmentMismatchError as exc:
+        raise PaymosConfigurationError(
+            "settings.PAYMOS['WEBHOOK_SECRET'] environment prefix conflicts with settings.PAYMOS['API_KEY']."
+        ) from exc
+
+
+def get_webhook_api_key() -> str:
+    """Read only ``API_KEY`` from ``settings.PAYMOS`` without validating unrelated client keys."""
+    raw = _get_raw_paymos_mapping()
+    return _read_optional_str(raw, "API_KEY", "")
+
+
 def get_webhook_settings(
     *,
     need_secret: bool = True,
@@ -139,11 +164,15 @@ def get_settings() -> PaymosSettings:
     base_url_raw = _read_optional_str(raw, "BASE_URL", PAYMOS_DEFAULT_BASE_URL)
     base_url = base_url_raw if base_url_raw.strip() else PAYMOS_DEFAULT_BASE_URL
 
+    api_key = _read_optional_str(raw, "API_KEY", "")
+    webhook_secret = _read_optional_str(raw, "WEBHOOK_SECRET", "")
+    validate_credential_environment_parity(api_key, webhook_secret)
+
     return PaymosSettings(
-        api_key=_read_optional_str(raw, "API_KEY", ""),
+        api_key=api_key,
         api_secret=_read_optional_str(raw, "API_SECRET", ""),
         project_id=_read_optional_str(raw, "PROJECT_ID", ""),
-        webhook_secret=_read_optional_str(raw, "WEBHOOK_SECRET", ""),
+        webhook_secret=webhook_secret,
         base_url=base_url,
         webhook_tolerance_seconds=_read_int(
             raw,

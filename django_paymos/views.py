@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from django.core.exceptions import RequestDataTooBig
@@ -14,13 +14,15 @@ from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
 from .client import PaymosConfigurationError
-from .conf import get_webhook_settings
+from .conf import get_webhook_api_key, get_webhook_settings
 from .crypto import (
     MAX_UNIX_TIMESTAMP,
     MAX_WEBHOOK_TOLERANCE_SECONDS,
     MIN_WEBHOOK_TOLERANCE_SECONDS,
     PAYMOS_WEBHOOK_SIGNATURE_HEADER,
+    WebhookEnvironmentMismatchError,
     WebhookVerificationResult,
+    verify_webhook_environment_parity,
     verify_webhook_signature_detailed,
 )
 from .signals import paymos_webhook_received
@@ -139,7 +141,8 @@ class PaymosWebhookView(View):
 
     http_method_names = ["post"]
 
-    webhook_secret: str | None = None
+    webhook_secret: str | Sequence[str] | None = None
+    api_key: str | None = None
     tolerance_seconds: int | None = None
     max_body_bytes: int | None = None
     now_seconds: int | Callable[[], int] | None = None
@@ -151,6 +154,7 @@ class PaymosWebhookView(View):
 
     def post(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
         need_secret = self.webhook_secret is None
+        need_api_key = self.api_key is None
         need_tolerance = self.tolerance_seconds is None
         need_max_bytes = self.max_body_bytes is None
 
@@ -166,7 +170,16 @@ class PaymosWebhookView(View):
         else:
             cfg_secret, cfg_tolerance, cfg_max_bytes = "", 0, 0
 
+        if need_api_key:
+            try:
+                cfg_api_key = get_webhook_api_key()
+            except PaymosConfigurationError:
+                return _server_config_error("settings.PAYMOS API_KEY configuration is invalid")
+        else:
+            cfg_api_key = ""
+
         secret = cfg_secret if need_secret else self.webhook_secret
+        resolved_api_key = cfg_api_key if need_api_key else self.api_key
         tolerance = cfg_tolerance if need_tolerance else self.tolerance_seconds
         max_bytes = cfg_max_bytes if need_max_bytes else self.max_body_bytes
 
@@ -220,12 +233,30 @@ class PaymosWebhookView(View):
                 )
 
         # Validate server configuration -> log server-side only and fail closed with uniform 401.
-        if not isinstance(secret, str) or not secret.strip():
+        secret_candidates: list[str]
+        if isinstance(secret, str):
+            if not secret.strip():
+                return _server_config_error("webhook signing secret is missing or empty")
+            try:
+                secret.encode("utf-8")
+            except UnicodeEncodeError:
+                return _server_config_error("webhook signing secret is not valid UTF-8")
+            secret_candidates = [secret]
+        elif isinstance(secret, Sequence) and not isinstance(secret, (bytes, bytearray)) and len(secret) > 0:
+            secret_candidates = []
+            for candidate in secret:
+                if not isinstance(candidate, str) or not candidate.strip():
+                    return _server_config_error("webhook signing secret list contains an empty or invalid entry")
+                try:
+                    candidate.encode("utf-8")
+                except UnicodeEncodeError:
+                    return _server_config_error("webhook signing secret is not valid UTF-8")
+                secret_candidates.append(candidate)
+        else:
             return _server_config_error("webhook signing secret is missing or empty")
-        try:
-            secret.encode("utf-8")
-        except UnicodeEncodeError:
-            return _server_config_error("webhook signing secret is not valid UTF-8")
+
+        if resolved_api_key is not None and not isinstance(resolved_api_key, str):
+            return _server_config_error("webhook api_key override must be a string or None")
 
         if (
             isinstance(tolerance, bool)
@@ -257,13 +288,35 @@ class PaymosWebhookView(View):
             return _error_response("invalid_body", "Webhook request body must be raw bytes.", status=400)
 
         signature_header = _get_header(request, PAYMOS_WEBHOOK_SIGNATURE_HEADER)
-        verification = verify_webhook_signature_detailed(
-            raw_bytes,
-            signature_header,
-            secret,
-            tolerance_seconds=tolerance,
-            now_seconds=resolved_now,
-        )
+        matched_secret: str | None = None
+        if len(secret_candidates) == 1:
+            verification = verify_webhook_signature_detailed(
+                raw_bytes,
+                signature_header,
+                secret_candidates[0],
+                tolerance_seconds=tolerance,
+                now_seconds=resolved_now,
+            )
+            if verification.valid:
+                matched_secret = secret_candidates[0]
+        else:
+            matched_result: WebhookVerificationResult | None = None
+            last_failure: WebhookVerificationResult | None = None
+            for candidate in secret_candidates:
+                candidate_res = verify_webhook_signature_detailed(
+                    raw_bytes,
+                    signature_header,
+                    candidate,
+                    tolerance_seconds=tolerance,
+                    now_seconds=resolved_now,
+                )
+                if candidate_res.valid and matched_result is None:
+                    matched_result = candidate_res
+                    matched_secret = candidate
+                elif not candidate_res.valid:
+                    last_failure = candidate_res
+            verification = matched_result if matched_result is not None else last_failure  # type: ignore[assignment]
+
         if not verification.valid:
             _log_if_server_misconfig(verification)
             return _invalid_signature_response()
@@ -281,6 +334,20 @@ class PaymosWebhookView(View):
 
         if not isinstance(event, dict):
             return _error_response("invalid_payload", "Webhook payload must be a JSON object.", status=400)
+
+        try:
+            verify_webhook_environment_parity(
+                event,
+                api_key=resolved_api_key,
+                webhook_secret=matched_secret,
+            )
+        except WebhookEnvironmentMismatchError:
+            logger.warning("Paymos webhook rejected due to environment mismatch.")
+            return _error_response(
+                "environment_mismatch",
+                "Webhook event environment does not match configured Paymos credentials.",
+                status=403,
+            )
 
         raw_event_id = event.get("event_id")
         raw_event_type = event.get("event_type")

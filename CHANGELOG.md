@@ -2,6 +2,12 @@
 
 All notable changes to `django-paymos` will be documented in this file.
 
+## [Unreleased]
+
+## [1.0.2] - 2026-12-30
+
+- fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)
+
 ## [1.0.1] - 2026-12-09
 
 ### Security & Changed

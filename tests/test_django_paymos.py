@@ -285,6 +285,7 @@ from django_paymos.conf import get_settings  # noqa: E402
 from django_paymos.crypto import (  # noqa: E402
     PAYMOS_TIMESTAMP_HEADER,
     PAYMOS_WEBHOOK_SIGNATURE_HEADER,
+    WebhookEnvironmentMismatchError,
     WebhookVerificationResult,
     build_webhook_signature_header,
     canonicalize_query,
@@ -294,8 +295,10 @@ from django_paymos.crypto import (  # noqa: E402
     sign_webhook_payload,
     utf16_len,
     validate_request_path,
+    verify_webhook_environment_parity,
     verify_webhook_signature,
     verify_webhook_signature_detailed,
+    verify_webhook_signature_with_matched_secret,
 )
 from django_paymos.signals import paymos_webhook_received  # noqa: E402
 from django_paymos.urls import urlpatterns as paymos_urlpatterns  # noqa: E402
@@ -1406,7 +1409,7 @@ class PaymosWebhookViewTests(unittest.TestCase):
         # ALL server misconfigurations MUST log via logger.error(...) server-side only and fail
         # closed with byte-identical HTTP 401 RFC 9457 invalid_signature (no 500 config disclosure
         # and no config-presence oracle).
-        body = b'{"event_id":"evt_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{}}'
+        body = b'{"event_id":"evt_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"is_test":true}}'
         sig = build_webhook_signature_header(self.SECRET, self.NOW, body)
         wrong_sig = build_webhook_signature_header("whsec_other_secret", self.NOW, body)
 
@@ -1573,7 +1576,7 @@ class PaymosWebhookViewTests(unittest.TestCase):
             view = self._view()
             json_bytes = (
                 b'{"event_id":"evt_bom","event_type":"invoice.paid","version":1,'
-                b'"occurred_at":1700000000,"data":{"invoice_id":"inv_1"}}'
+                b'"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":true}}'
             )
             bom_bytes = b"\xef\xbb\xbf" + json_bytes
 
@@ -1655,7 +1658,7 @@ class PaymosWebhookViewTests(unittest.TestCase):
 
     def test_client_auth_failures_return_uniform_401(self) -> None:
         view = self._view()
-        body = b'{"event_id":"evt_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{}}'
+        body = b'{"event_id":"evt_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"is_test":true}}'
         sig = build_webhook_signature_header(self.SECRET, self.NOW, body)
         legacy_header = "X-" + "Paymos-Signature"
 
@@ -1688,7 +1691,7 @@ class PaymosWebhookViewTests(unittest.TestCase):
         from unittest.mock import patch
 
         view = self._view()
-        body = b'{"event_id":"evt_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{}}'
+        body = b'{"event_id":"evt_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"is_test":true}}'
         sig = build_webhook_signature_header(self.SECRET, self.NOW, body)
         poison = "POISONED_INTERNAL_DETAIL_whsec_secret_123"
         observed_bodies: set[bytes] = set()
@@ -1801,6 +1804,210 @@ class PaymosWebhookViewTests(unittest.TestCase):
             self.assertNotIn("RuntimeError", resp_text)
         finally:
             paymos_webhook_received.disconnect(exploding_receiver)
+
+    def test_webhook_environment_parity_settings_rotation_and_fail_closed(self) -> None:
+        # 1. conf.get_settings() rejects conflicting API_KEY vs WEBHOOK_SECRET prefixes
+        for bad_pair in (
+            {"API_KEY": "pk_live_1", "WEBHOOK_SECRET": "whsec_test_1"},
+            {"API_KEY": "rk_live_1", "WEBHOOK_SECRET": "whsec_test_1"},
+            {"API_KEY": "pk_test_1", "WEBHOOK_SECRET": "whsec_live_1"},
+            {"API_KEY": "rk_test_1", "WEBHOOK_SECRET": "whsec_live_1"},
+        ):
+            with self.subTest(bad_pair=bad_pair), _SettingsPatch(bad_pair):
+                with self.assertRaises(PaymosConfigurationError):
+                    get_settings()
+
+        for good_pair in (
+            {"API_KEY": "pk_live_1", "WEBHOOK_SECRET": "whsec_live_1"},
+            {"API_KEY": "pk_test_1", "WEBHOOK_SECRET": "whsec_test_1"},
+            {"API_KEY": "pk_live_1", "WEBHOOK_SECRET": "whsec_generic"},
+            {"WEBHOOK_SECRET": "whsec_test_1"},
+        ):
+            with self.subTest(good_pair=good_pair), _SettingsPatch(good_pair):
+                cfg = get_settings()
+                self.assertEqual(cfg.webhook_secret, good_pair["WEBHOOK_SECRET"])
+
+        received: list[dict[str, Any]] = []
+
+        def recorder(sender: Any, event: dict[str, Any], **kwargs: Any) -> None:
+            received.append(event)
+
+        paymos_webhook_received.connect(recorder)
+        try:
+            live_body = (
+                b'{"event_id":"evt_live_ok","event_type":"invoice.paid","version":1,'
+                b'"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":false}}'
+            )
+            sandbox_body = (
+                b'{"event_id":"evt_sandbox","event_type":"invoice.paid","version":1,'
+                b'"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":true}}'
+            )
+
+            # 2. Live API_KEY + whsec_live_ accepts is_test: false and rejects is_test: true before signal
+            with _SettingsPatch({"API_KEY": "pk_live_prod", "WEBHOOK_SECRET": "whsec_live_prod"}):
+                view = self._view()
+                resp_ok = view(
+                    _make_request(
+                        "POST",
+                        body=live_body,
+                        headers={
+                            PAYMOS_WEBHOOK_SIGNATURE_HEADER: build_webhook_signature_header(
+                                "whsec_live_prod", self.NOW, live_body
+                            )
+                        },
+                    )
+                )
+                self.assertEqual(resp_ok.status_code, 200)
+                self.assertEqual(len(received), 1)
+
+                resp_cross = view(
+                    _make_request(
+                        "POST",
+                        body=sandbox_body,
+                        headers={
+                            PAYMOS_WEBHOOK_SIGNATURE_HEADER: build_webhook_signature_header(
+                                "whsec_live_prod", self.NOW, sandbox_body
+                            )
+                        },
+                    )
+                )
+                self._assert_problem_response(resp_cross, 403, "environment_mismatch", "Forbidden")
+                self.assertEqual(len(received), 1)
+
+            # 3. Conflicting API_KEY (pk_live_) vs WEBHOOK_SECRET (whsec_test_) returns 403 for both is_test values
+            #    while unauthenticated bad signature still returns uniform 401 (zero config oracle)
+            with _SettingsPatch({"API_KEY": "pk_live_prod", "WEBHOOK_SECRET": "whsec_test_conflict"}):
+                view = self._view()
+                resp_unauth = view(
+                    _make_request(
+                        "POST",
+                        body=live_body,
+                        headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: f"t={self.NOW},v1={'0' * 64}"},
+                    )
+                )
+                self._assert_uniform_invalid_signature(resp_unauth)
+
+                for candidate in (live_body, sandbox_body):
+                    resp_conflict = view(
+                        _make_request(
+                            "POST",
+                            body=candidate,
+                            headers={
+                                PAYMOS_WEBHOOK_SIGNATURE_HEADER: build_webhook_signature_header(
+                                    "whsec_test_conflict", self.NOW, candidate
+                                )
+                            },
+                        )
+                    )
+                    self._assert_problem_response(resp_conflict, 403, "environment_mismatch", "Forbidden")
+                    self.assertNotIn("whsec_test_conflict", resp_conflict.content.decode("utf-8"))
+                    self.assertEqual(len(received), 1)
+
+            # 4. Strict boolean data.is_test enforcement (reject missing, null, string, int, non-dict data)
+            with _SettingsPatch({"API_KEY": "pk_test_1", "WEBHOOK_SECRET": "whsec_test_1"}):
+                view = self._view()
+                bad_payloads = [
+                    b'{"event_id":"evt_m","event_type":"invoice.paid","data":{"invoice_id":"inv_1"}}',
+                    b'{"event_id":"evt_n","event_type":"invoice.paid","data":{"invoice_id":"inv_1","is_test":null}}',
+                    b'{"event_id":"evt_s1","event_type":"invoice.paid","data":{"invoice_id":"inv_1","is_test":"true"}}',
+                    b'{"event_id":"evt_s0","event_type":"invoice.paid","data":{"invoice_id":"inv_1","is_test":"false"}}',
+                    b'{"event_id":"evt_i1","event_type":"invoice.paid","data":{"invoice_id":"inv_1","is_test":1}}',
+                    b'{"event_id":"evt_i0","event_type":"invoice.paid","data":{"invoice_id":"inv_1","is_test":0}}',
+                    b'{"event_id":"evt_nodata","event_type":"invoice.paid"}',
+                    b'{"event_id":"evt_listdata","event_type":"invoice.paid","data":[]}',
+                ]
+                for bad_body in bad_payloads:
+                    with self.subTest(bad_body=bad_body):
+                        resp_bad = view(
+                            _make_request(
+                                "POST",
+                                body=bad_body,
+                                headers={
+                                    PAYMOS_WEBHOOK_SIGNATURE_HEADER: build_webhook_signature_header(
+                                        "whsec_test_1", self.NOW, bad_body
+                                    )
+                                },
+                            )
+                        )
+                        self._assert_problem_response(resp_bad, 403, "environment_mismatch", "Forbidden")
+                        self.assertEqual(len(received), 1)
+
+            # 5. Live API_KEY + unprefixed whsec_* enforces live environment
+            with _SettingsPatch({"API_KEY": "pk_live_prod", "WEBHOOK_SECRET": "whsec_generic"}):
+                view = self._view()
+                resp_gen_bad = view(
+                    _make_request(
+                        "POST",
+                        body=sandbox_body,
+                        headers={
+                            PAYMOS_WEBHOOK_SIGNATURE_HEADER: build_webhook_signature_header(
+                                "whsec_generic", self.NOW, sandbox_body
+                            )
+                        },
+                    )
+                )
+                self._assert_problem_response(resp_gen_bad, 403, "environment_mismatch", "Forbidden")
+                self.assertEqual(len(received), 1)
+
+                resp_gen_ok = view(
+                    _make_request(
+                        "POST",
+                        body=live_body,
+                        headers={
+                            PAYMOS_WEBHOOK_SIGNATURE_HEADER: build_webhook_signature_header(
+                                "whsec_generic", self.NOW, live_body
+                            )
+                        },
+                    )
+                )
+                self.assertEqual(resp_gen_ok.status_code, 200)
+                self.assertEqual(len(received), 2)
+
+            # 6. Secret rotation tracks exact matched secret and validates its prefix against api_key & data.is_test
+            sig_secondary = build_webhook_signature_header("whsec_test_secondary", self.NOW, sandbox_body)
+            res_match, matched = verify_webhook_signature_with_matched_secret(
+                sandbox_body,
+                sig_secondary,
+                ("whsec_live_primary", "whsec_test_secondary"),
+                now_seconds=self.NOW,
+            )
+            self.assertTrue(res_match.valid)
+            self.assertEqual(matched, "whsec_test_secondary")
+
+            with self.assertRaises(WebhookEnvironmentMismatchError):
+                verify_webhook_environment_parity(
+                    {"data": {"is_test": True}},
+                    api_key="pk_live_prod",
+                    webhook_secret=matched,
+                )
+
+            with _SettingsPatch({"API_KEY": "pk_live_prod"}):
+                rot_view = self._view(webhook_secret=("whsec_live_primary", "whsec_test_secondary"))
+                resp_rot_conflict = rot_view(
+                    _make_request(
+                        "POST",
+                        body=sandbox_body,
+                        headers={PAYMOS_WEBHOOK_SIGNATURE_HEADER: sig_secondary},
+                    )
+                )
+                self._assert_problem_response(resp_rot_conflict, 403, "environment_mismatch", "Forbidden")
+                self.assertEqual(len(received), 2)
+
+                resp_rot_live_ok = rot_view(
+                    _make_request(
+                        "POST",
+                        body=live_body,
+                        headers={
+                            PAYMOS_WEBHOOK_SIGNATURE_HEADER: build_webhook_signature_header(
+                                "whsec_live_primary", self.NOW, live_body
+                            )
+                        },
+                    )
+                )
+                self.assertEqual(resp_rot_live_ok.status_code, 200)
+                self.assertEqual(len(received), 3)
+        finally:
+            paymos_webhook_received.disconnect(recorder)
 
 
 if __name__ == "__main__":
