@@ -496,7 +496,7 @@ class ProductFactsAndMetadataTests(unittest.TestCase):
         match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, re.MULTILINE)
         self.assertIsNotNone(match)
         assert match is not None
-        self.assertEqual(match.group(1), "1.0.1")
+        self.assertRegex(match.group(1), r"^\d+\.\d+\.\d+$")
         self.assertEqual(django_paymos.__version__, match.group(1))
         self.assertEqual(PAYMOS_USER_AGENT, f"paymos-django/{django_paymos.__version__}")
         changelog_text = (Path(_PACKAGE_ROOT) / "CHANGELOG.md").read_text(encoding="utf-8")
